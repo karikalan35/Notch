@@ -1,5 +1,5 @@
 # Islet network helper: Wi-Fi networks and Bluetooth devices for the Controls tab.
-# Commands on stdin: wifiscan | wifidisc | wificonn <base64 json: ssid, pass, auth> | btscan
+# Commands on stdin: wifiscan | wifidisc | wificonn <base64 json: ssid, pass, auth> | btscan | btnearby | btconn <ADDR> | btdisc <ADDR> | btpair <ADDR>
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 function Say($t) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() }
@@ -63,21 +63,130 @@ function Connect-Wifi($ssid, $pass, $auth) {
   [void](netsh wlan connect name="$ssid")
 }
 
-# ---------- Bluetooth (paired devices and whether they are connected) ----------
-function Get-BtList {
-  [void][Windows.Devices.Enumeration.DeviceInformation, Windows.Devices.Enumeration, ContentType = WindowsRuntime]
-  [void][Windows.Devices.Enumeration.DeviceInformationCollection, Windows.Devices.Enumeration, ContentType = WindowsRuntime]
-  [void][Windows.Devices.Bluetooth.BluetoothDevice, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
-  $sel = [Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromPairingState($true)
-  $infos = Await ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($sel)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
-  $list = @()
-  foreach ($i in $infos) {
-    $c = $false
-    try { $d = Await ([Windows.Devices.Bluetooth.BluetoothDevice]::FromIdAsync($i.Id)) ([Windows.Devices.Bluetooth.BluetoothDevice]); $c = ([string]$d.ConnectionStatus -eq 'Connected') } catch {}
-    $list += [ordered]@{ name = [string]$i.Name; connected = [bool]$c }
+# ---------- Bluetooth (the classic Windows Bluetooth API: list, connect, disconnect, find and pair devices) ----------
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class Bt {
+  [StructLayout(LayoutKind.Sequential)] struct SYSTEMTIME { public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct DEVICE_INFO {
+    public int dwSize; public ulong Address; public uint ulClassofDevice; public int fConnected; public int fRemembered; public int fAuthenticated;
+    public SYSTEMTIME stLastSeen; public SYSTEMTIME stLastUsed;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string szName;
   }
-  $list = @($list | Sort-Object @{ Expression = { -[int]$_.connected } }, name)
-  Say ('btlist ' + (ConvertTo-Json -InputObject $list -Compress))
+  [StructLayout(LayoutKind.Sequential)]
+  struct SEARCH_PARAMS { public int dwSize; public int fReturnAuthenticated; public int fReturnRemembered; public int fReturnUnknown; public int fReturnConnected; public int fIssueInquiry; public byte cTimeoutMultiplier; public IntPtr hRadio; }
+  [StructLayout(LayoutKind.Sequential)] struct FIND_RADIO { public int dwSize; }
+
+  [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstRadio(ref FIND_RADIO p, out IntPtr h);
+  [DllImport("bthprops.cpl")] static extern bool BluetoothFindRadioClose(IntPtr h);
+  [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstDevice(ref SEARCH_PARAMS p, ref DEVICE_INFO d);
+  [DllImport("bthprops.cpl")] static extern bool BluetoothFindNextDevice(IntPtr h, ref DEVICE_INFO d);
+  [DllImport("bthprops.cpl")] static extern bool BluetoothFindDeviceClose(IntPtr h);
+  [DllImport("bthprops.cpl")] static extern int BluetoothGetDeviceInfo(IntPtr r, ref DEVICE_INFO d);
+  [DllImport("bthprops.cpl")] static extern int BluetoothSetServiceState(IntPtr r, ref DEVICE_INFO d, ref Guid g, int flags);
+  [DllImport("bthprops.cpl")] static extern int BluetoothAuthenticateDeviceEx(IntPtr hwnd, IntPtr r, ref DEVICE_INFO d, IntPtr oob, int requirement);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+  // audio sink, hands-free, headset, keyboard/mouse (HID): turning these off and on again makes Windows drop and re-make the connection
+  static readonly Guid[] SVC = {
+    new Guid("0000110b-0000-1000-8000-00805f9b34fb"), new Guid("0000111e-0000-1000-8000-00805f9b34fb"),
+    new Guid("00001108-0000-1000-8000-00805f9b34fb"), new Guid("00001124-0000-1000-8000-00805f9b34fb") };
+
+  static bool OpenRadio(out IntPtr radio) {
+    FIND_RADIO fr = new FIND_RADIO(); fr.dwSize = Marshal.SizeOf(typeof(FIND_RADIO));
+    IntPtr hf = BluetoothFindFirstRadio(ref fr, out radio);
+    if (hf == IntPtr.Zero) return false;
+    BluetoothFindRadioClose(hf); return true;
+  }
+  static DEVICE_INFO NewInfo() { DEVICE_INFO d = new DEVICE_INFO(); d.dwSize = Marshal.SizeOf(typeof(DEVICE_INFO)); return d; }
+  static List<DEVICE_INFO> Search(IntPtr radio, bool inquiry) {
+    List<DEVICE_INFO> list = new List<DEVICE_INFO>();
+    SEARCH_PARAMS sp = new SEARCH_PARAMS();
+    sp.dwSize = Marshal.SizeOf(typeof(SEARCH_PARAMS)); sp.fReturnAuthenticated = 1; sp.fReturnRemembered = 1; sp.fReturnConnected = 1;
+    sp.fReturnUnknown = inquiry ? 1 : 0; sp.fIssueInquiry = inquiry ? 1 : 0; sp.cTimeoutMultiplier = 6; sp.hRadio = radio;
+    DEVICE_INFO di = NewInfo();
+    IntPtr h = BluetoothFindFirstDevice(ref sp, ref di);
+    if (h == IntPtr.Zero) return list;
+    do { list.Add(di); di = NewInfo(); } while (BluetoothFindNextDevice(h, ref di));
+    BluetoothFindDeviceClose(h);
+    return list;
+  }
+  // one line per device: ADDRESS|name|connected|remembered|authenticated|classOfDevice
+  public static string List(bool inquiry) {
+    IntPtr r; if (!OpenRadio(out r)) return "ERR:noradio";
+    try {
+      StringBuilder sb = new StringBuilder();
+      foreach (DEVICE_INFO d in Search(r, inquiry)) sb.AppendLine(d.Address.ToString("X12") + "|" + d.szName + "|" + d.fConnected + "|" + d.fRemembered + "|" + d.fAuthenticated + "|" + d.ulClassofDevice);
+      return sb.ToString();
+    } finally { CloseHandle(r); }
+  }
+  static bool Lookup(IntPtr r, string hex, out DEVICE_INFO d) {
+    d = NewInfo(); d.Address = Convert.ToUInt64(hex, 16);
+    return BluetoothGetDeviceInfo(r, ref d) == 0;
+  }
+  public static string Connect(string hex) {
+    IntPtr r; if (!OpenRadio(out r)) return "ERR:noradio";
+    try {
+      DEVICE_INFO d; if (!Lookup(r, hex, out d)) return "ERR:unknown";
+      foreach (Guid g in SVC) { Guid gg = g; BluetoothSetServiceState(r, ref d, ref gg, 0); }
+      Thread.Sleep(400);
+      int ok = 0;
+      foreach (Guid g in SVC) { Guid gg = g; if (BluetoothSetServiceState(r, ref d, ref gg, 1) == 0) ok++; }
+      return ok > 0 ? "OK" : "ERR:noservice";
+    } finally { CloseHandle(r); }
+  }
+  public static string Disconnect(string hex) {
+    IntPtr r; if (!OpenRadio(out r)) return "ERR:noradio";
+    try {
+      DEVICE_INFO d; if (!Lookup(r, hex, out d)) return "ERR:unknown";
+      foreach (Guid g in SVC) { Guid gg = g; BluetoothSetServiceState(r, ref d, ref gg, 0); }
+      return "OK";
+    } finally { CloseHandle(r); }
+  }
+  public static string Pair(string hex) {
+    IntPtr r; if (!OpenRadio(out r)) return "ERR:noradio";
+    try {
+      DEVICE_INFO d; if (!Lookup(r, hex, out d)) return "ERR:unknown";
+      int rc = BluetoothAuthenticateDeviceEx(IntPtr.Zero, r, ref d, IntPtr.Zero, 2);
+      return rc == 0 ? "OK" : "ERR:pair" + rc;
+    } finally { CloseHandle(r); }
+  }
+}
+"@
+
+function Get-BtDevices([bool]$inquiry) {
+  $raw = [Bt]::List($inquiry)
+  if ($raw -like 'ERR:*') { throw 'noradio' }
+  $out = @()
+  foreach ($line in ($raw -split "`r?`n")) {
+    if (-not $line) { continue }
+    $p = $line.Split('|')
+    $name = $p[1]; if (-not $name) { $name = 'Unknown device' }
+    $out += [ordered]@{ addr = $p[0]; name = $name; connected = ($p[2] -ne '0'); paired = (($p[3] -ne '0') -or ($p[4] -ne '0')) }
+  }
+  return $out
+}
+function Send-BtPaired {
+  $l = @(Get-BtDevices $false | Where-Object { $_.paired } | Sort-Object @{ Expression = { -[int]$_.connected } }, name)
+  Say ('btlist ' + (ConvertTo-Json -InputObject $l -Compress))
+}
+function Send-BtNearby {
+  $l = @(Get-BtDevices $true | Where-Object { -not $_.paired } | Sort-Object name)
+  Say ('btnearby ' + (ConvertTo-Json -InputObject $l -Compress))
+}
+function Bt-Name($addr) { $m = Get-BtDevices $false | Where-Object { $_.addr -eq $addr } | Select-Object -First 1; if ($m) { return $m.name } else { return 'the device' } }
+function Bt-Result($r, $okText) {
+  if ($r -eq 'OK') { Msg $okText }
+  elseif ($r -like 'ERR:noradio') { Msg 'Bluetooth is off or not available on this PC' }
+  elseif ($r -like 'ERR:unknown') { Msg 'Windows does not know that device any more. Refresh the list.' }
+  elseif ($r -like 'ERR:noservice') { Msg 'That device would not connect. Make sure it is on and in range.' }
+  else { Msg ('Could not finish (' + $r + ')') }
 }
 
 while (($line = [Console]::In.ReadLine()) -ne $null) {
@@ -94,7 +203,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         Get-WifiList
         Msg ''
       }
-      'btscan' { try { Get-BtList } catch { Say 'btlist []'; Msg 'Bluetooth is off or not available on this PC' } }
+      'btscan' { try { Send-BtPaired } catch { Say 'btlist []'; Msg 'Bluetooth is off or not available on this PC' } }
+      'btnearby' { try { Msg 'Looking for nearby devices...'; Send-BtNearby; Msg '' } catch { Say 'btnearby []'; Msg 'Bluetooth is off or not available on this PC' } }
+      'btconn' { $n = Bt-Name $p[1]; Msg ('Connecting to ' + $n + '...'); $r = [Bt]::Connect($p[1]); Start-Sleep -Seconds 2; Send-BtPaired; Bt-Result $r ('Connected to ' + $n) }
+      'btdisc' { $n = Bt-Name $p[1]; $r = [Bt]::Disconnect($p[1]); Start-Sleep -Seconds 1; Send-BtPaired; Bt-Result $r ('Disconnected from ' + $n) }
+      'btpair' { Msg 'Pairing... Windows may ask you to confirm.'; $r = [Bt]::Pair($p[1]); if ($r -eq 'OK') { $c = [Bt]::Connect($p[1]); Start-Sleep -Seconds 2 }; Send-BtPaired; Bt-Result $r 'Paired. If it is not connected yet, press Connect.' }
     }
   } catch { Msg ('Something went wrong: ' + $_.Exception.Message) }
 }

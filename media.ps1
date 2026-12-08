@@ -131,7 +131,10 @@ function Poll-Vlc {
   if ($null -eq $v) { $script:vlcKey = ''; return '{"none":true}' }
   $key = 'vlc|' + $v.title
   if ($key -ne $script:vlcKey) { $script:vlcKey = $key; $script:vlcPlaying = $true }
-  $o = [ordered]@{ none = $false; key = $key; app = 'vlc.exe'; exe = $v.exe; title = $v.title; artist = 'VLC'; playing = $script:vlcPlaying; pos = 0; dur = 0; canSeek = $false }
+  $ext = ([IO.Path]::GetExtension($v.title)).ToLower()                      # VLC shows the file name: its ending tells music from video
+  $vtype = ''
+  if ('.mp4','.mkv','.avi','.mov','.webm','.wmv','.m4v','.flv','.mpg','.mpeg','.ts' -contains $ext) { $vtype = 'Video' } elseif ('.mp3','.flac','.wav','.m4a','.aac','.ogg','.opus','.wma' -contains $ext) { $vtype = 'Music' }
+  $o = [ordered]@{ none = $false; key = $key; app = 'vlc.exe'; exe = $v.exe; title = $v.title; artist = 'VLC'; playing = $script:vlcPlaying; pos = 0; dur = 0; canSeek = $false; type = $vtype }
   $o | ConvertTo-Json -Compress
 }
 
@@ -152,6 +155,7 @@ function Poll {
   if ($dur -gt 0) { $pos = [math]::Min($pos, $dur) }
   $pos = [math]::Max(0, $pos)
   $key = [string]$s.SourceAppUserModelId + '|' + [string]$p.Title + '|' + [string]$p.Artist
+  $ptype = ''; if ($null -ne $info.PlaybackType) { $ptype = [string]$info.PlaybackType }       # Music, Video, Image or Unknown
   $shuf = $null; if ($null -ne $info.IsShuffleActive) { $shuf = [bool]$info.IsShuffleActive }
   $rep = ''; if ($null -ne $info.AutoRepeatMode) { $rep = [string]$info.AutoRepeatMode }      # None | Track | List
   $o = [ordered]@{
@@ -165,6 +169,7 @@ function Poll {
     pos = [math]::Round($pos, 1)
     dur = [math]::Round($dur, 1)
     canSeek = [bool]$info.Controls.IsPlaybackPositionEnabled
+    type = $ptype
     shuffle = $shuf
     canShuffle = [bool]$info.Controls.IsShuffleEnabled
     repeat = $rep
